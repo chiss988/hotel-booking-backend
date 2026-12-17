@@ -32,6 +32,15 @@ const roomSchema = new mongoose.Schema({
   available: {
     type: Boolean,
     default: true
+  },
+  // Điểm đánh giá (tự cập nhật khi có đánh giá mới)
+  ratingAvg: {
+    type: Number,
+    default: 0
+  },
+  ratingCount: {
+    type: Number,
+    default: 0
   }
 }, { timestamps: true });
 

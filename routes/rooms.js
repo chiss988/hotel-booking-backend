@@ -4,6 +4,8 @@ const mongoose = require('mongoose');
 const multer = require('multer');
 const Room = require('../models/Room');
 const RoomImage = require('../models/RoomImage');
+const Booking = require('../models/Booking');
+const { expireStaleBookings, ACTIVE_STATUSES } = require('../utils/booking');
 const { auth, adminOnly } = require('../middleware/auth');
 
 const IMG_PREFIX = '/api/rooms/images/';
@@ -90,6 +92,22 @@ router.get('/', async (req, res) => {
   }
 });
 
+// Public: các khoảng ngày đã có người đặt (để app làm mờ ngày không chọn được)
+router.get('/:id/booked-dates', async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.json([]);
+    await expireStaleBookings();
+    const bookings = await Booking.find({
+      room: req.params.id,
+      status: { $in: ACTIVE_STATUSES },
+      checkOut: { $gte: new Date() },
+    }).select('checkIn checkOut -_id').sort({ checkIn: 1 });
+    res.json(bookings);
+  } catch (e) {
+    res.status(500).json({ message: 'Lỗi server' });
+  }
+});
+
 // Public: chi tiết phòng
 router.get('/:id', async (req, res) => {
   try {
@@ -148,6 +166,14 @@ router.delete('/:id', auth, adminOnly, async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(404).json({ message: 'Không tìm thấy phòng' });
+    }
+    const upcoming = await Booking.exists({
+      room: req.params.id,
+      status: { $in: ['paid', 'confirmed'] },
+      checkOut: { $gte: new Date() },
+    });
+    if (upcoming) {
+      return res.status(400).json({ message: 'Phòng đang có đơn đặt sắp tới, không thể xoá. Hãy huỷ các đơn đó trước.' });
     }
     const room = await Room.findByIdAndDelete(req.params.id);
     if (!room) return res.status(404).json({ message: 'Không tìm thấy phòng' });
