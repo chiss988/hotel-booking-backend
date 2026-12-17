@@ -19,7 +19,11 @@ const roomSchema = new mongoose.Schema({
   },
   image: {
     type: String,
-    default: ''
+    default: '' // trường cũ, giữ lại cho tương thích
+  },
+  images: {
+    type: [String], // đường dẫn dạng /api/rooms/images/<id>
+    default: []
   },
   capacity: {
     type: Number,
