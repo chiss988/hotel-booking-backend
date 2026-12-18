@@ -20,6 +20,8 @@ app.use('/api/rooms', require('./routes/rooms'));
 app.use('/api/bookings', require('./routes/bookings'));
 app.use('/api/reviews', require('./routes/reviews'));
 app.use('/api/payments', require('./routes/payments'));
+app.use('/api/vouchers', require('./routes/vouchers'));
+app.use('/api/notifications', require('./routes/notifications'));
 
 // Route ping để chống server ngủ
 app.get('/ping', (req, res) => {

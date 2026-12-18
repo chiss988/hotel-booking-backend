@@ -3,7 +3,7 @@ const Booking = require('../models/Booking');
 
 const HOLD_MINUTES = Number(process.env.HOLD_MINUTES || 15);    // giữ phòng chờ cọc
 const DEPOSIT_AMOUNT = Number(process.env.DEPOSIT_AMOUNT || 100000);
-const ACTIVE_STATUSES = ['pending', 'paid', 'confirmed'];
+const ACTIVE_STATUSES = ['pending', 'paid', 'confirmed', 'checked_in'];
 
 // Đơn chờ cọc quá hạn -> tự huỷ để nhả phòng
 const expireStaleBookings = () =>

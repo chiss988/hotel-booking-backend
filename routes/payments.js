@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const Booking = require('../models/Booking');
 const { findOverlap } = require('../utils/booking');
+const { notifyBooking, fmtVND } = require('../utils/notify');
 
 // SePay gọi vào đây mỗi khi tài khoản ngân hàng có biến động số dư
 // Cấu hình trên my.sepay.vn: URL = https://<server>/api/payments/sepay-webhook, xác thực = API Key
@@ -57,6 +58,15 @@ router.post('/sepay-webhook', async (req, res) => {
       }
     }
     await booking.save();
+
+    if (booking.status === 'paid') {
+      await booking.populate('room');
+      await notifyBooking(booking, {
+        title: 'Đã nhận tiền đặt cọc',
+        body: `Khách sạn đã nhận ${fmtVND(amount)} cho đơn ${booking.paymentCode}. Đơn đang chờ khách sạn xác nhận.`,
+        email: true,
+      });
+    }
 
     res.json({ success: true });
   } catch (err) {

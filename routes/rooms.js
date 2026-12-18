@@ -39,6 +39,14 @@ const pickRoomFields = (body) => {
   if (body.price !== undefined) data.price = Number(body.price);
   if (body.capacity !== undefined) data.capacity = Number(body.capacity);
   if (body.available !== undefined) data.available = Boolean(body.available);
+  if (body.amenities !== undefined) {
+    data.amenities = (Array.isArray(body.amenities) ? body.amenities : [])
+      .map((a) => String(a).trim())
+      .filter(Boolean)
+      .slice(0, 30);
+  }
+  if (body.area !== undefined) data.area = Math.max(0, Number(body.area) || 0);
+  if (body.bedType !== undefined) data.bedType = String(body.bedType).trim().slice(0, 60);
   if (body.images !== undefined) {
     data.images = cleanImages(body.images);
     data.image = data.images[0] || '';
@@ -83,9 +91,27 @@ router.get('/images/:id', async (req, res) => {
 // ===== PHÒNG =====
 
 // Public: danh sách phòng
+// Có thể lọc phòng còn trống: /api/rooms?checkIn=...&checkOut=...&guests=2
 router.get('/', async (req, res) => {
   try {
-    const rooms = await Room.find().sort({ createdAt: -1 });
+    const filter = {};
+    const guests = Number(req.query.guests) || 0;
+    if (guests > 0) filter.capacity = { $gte: guests };
+
+    const ci = req.query.checkIn ? new Date(req.query.checkIn) : null;
+    const co = req.query.checkOut ? new Date(req.query.checkOut) : null;
+    if (ci && co && !isNaN(ci) && !isNaN(co) && co > ci) {
+      await expireStaleBookings();
+      const busy = await Booking.distinct('room', {
+        status: { $in: ACTIVE_STATUSES },
+        checkIn: { $lt: co },
+        checkOut: { $gt: ci },
+      });
+      filter._id = { $nin: busy };
+      filter.available = { $ne: false };
+    }
+
+    const rooms = await Room.find(filter).sort({ createdAt: -1 });
     res.json(rooms);
   } catch (e) {
     res.status(500).json({ message: 'Lỗi server' });

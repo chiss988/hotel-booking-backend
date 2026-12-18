@@ -29,6 +29,19 @@ const roomSchema = new mongoose.Schema({
     type: Number,
     default: 2
   },
+  // Thông tin thêm
+  amenities: {
+    type: [String], // VD: ['wifi', 'ac', 'bathtub']
+    default: []
+  },
+  area: {
+    type: Number, // m²
+    default: 0
+  },
+  bedType: {
+    type: String, // VD: '1 giường đôi'
+    default: ''
+  },
   available: {
     type: Boolean,
     default: true

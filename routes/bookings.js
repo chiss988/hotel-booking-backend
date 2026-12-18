@@ -13,11 +13,16 @@ const {
   paymentInfo,
   countNights,
 } = require('../utils/booking');
+const { checkVoucher, consumeVoucher, releaseVoucher } = require('../utils/voucher');
+const { notifyBooking, fmtDate } = require('../utils/notify');
 
 const MAX_NIGHTS = 30;
 
 const canView = (booking, user) =>
   user.role === 'admin' || String(booking.user?._id || booking.user) === String(user.id);
+
+const findBooking = async (id) =>
+  mongoose.isValidObjectId(id) ? Booking.findById(id).populate('room') : null;
 
 // ===== KHÁCH: tạo đơn đặt phòng =====
 router.post('/', auth, async (req, res) => {
@@ -43,9 +48,27 @@ router.post('/', auth, async (req, res) => {
     const nights = countNights(ci, co);
     if (nights > MAX_NIGHTS) return res.status(400).json({ message: `Chỉ đặt tối đa ${MAX_NIGHTS} đêm` });
 
+    const guests = Math.max(1, Math.floor(Number(req.body.guests) || 1));
+    if (guests > (room.capacity || 1)) {
+      return res.status(400).json({ message: `Phòng này tối đa ${room.capacity} khách` });
+    }
+
     await expireStaleBookings();
     if (await findOverlap(room._id, ci, co)) {
       return res.status(409).json({ message: 'Phòng đã có người đặt trong khoảng ngày này, vui lòng chọn ngày khác' });
+    }
+
+    // Mã giảm giá
+    const subtotal = room.price * nights;
+    let discount = 0;
+    let voucherCode = '';
+    if (req.body.voucherCode) {
+      const r = await checkVoucher(req.body.voucherCode, subtotal);
+      if (!r.ok) return res.status(400).json({ message: r.message });
+      const used = await consumeVoucher(r.voucher);
+      if (!used) return res.status(400).json({ message: 'Mã giảm giá đã hết lượt sử dụng' });
+      discount = r.discount;
+      voucherCode = r.voucher.code;
     }
 
     const booking = await Booking.create({
@@ -53,11 +76,22 @@ router.post('/', auth, async (req, res) => {
       room: room._id,
       checkIn: ci,
       checkOut: co,
+      guests,
+      specialRequests: String(req.body.specialRequests || '').trim().slice(0, 500),
       pricePerNight: room.price,
       nights,
-      totalPrice: room.price * nights,
+      subtotal,
+      voucherCode,
+      discount,
+      totalPrice: subtotal - discount,
       depositAmount: DEPOSIT_AMOUNT,
       paymentCode: await genPaymentCode(),
+    });
+    booking.room = room;
+
+    await notifyBooking(booking, {
+      title: 'Đã tạo đơn đặt phòng',
+      body: `Đơn ${booking.paymentCode} – ${room.name}, ${fmtDate(ci)} → ${fmtDate(co)}. Vui lòng chuyển khoản đặt cọc trong 15 phút để giữ phòng.`,
     });
 
     res.status(201).json({
@@ -66,6 +100,7 @@ router.post('/', auth, async (req, res) => {
       payment: paymentInfo(booking),
     });
   } catch (err) {
+    console.error(err);
     res.status(500).json({ message: 'Lỗi server' });
   }
 });
@@ -102,31 +137,33 @@ router.get('/', auth, adminOnly, async (req, res) => {
   }
 });
 
-// ===== Chi tiết 1 đơn (chủ đơn hoặc admin) – app gọi lặp lại để biết đã nhận tiền chưa =====
+// ===== Chi tiết 1 đơn (chủ đơn hoặc admin) =====
 router.get('/:id', auth, async (req, res) => {
   try {
-    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Không tìm thấy đơn' });
     await expireStaleBookings();
-    const booking = await Booking.findById(req.params.id).populate('room');
+    const booking = await findBooking(req.params.id);
     if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
     if (!canView(booking, req.user)) return res.status(403).json({ message: 'Không có quyền' });
 
-    res.json({ booking, payment: paymentInfo(booking) });
+    const reviewed = await Review.exists({ booking: booking._id });
+    res.json({ booking: { ...booking.toObject(), reviewed: Boolean(reviewed) }, payment: paymentInfo(booking) });
   } catch (err) {
     res.status(500).json({ message: 'Lỗi server' });
   }
 });
 
-// ===== Huỷ đơn (khách: khi chưa được xác nhận; admin: bất kỳ lúc nào) =====
+// ===== Huỷ đơn (khách: khi chưa được xác nhận; admin: khi khách chưa nhận phòng) =====
 router.post('/:id/cancel', auth, async (req, res) => {
   try {
-    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Không tìm thấy đơn' });
-    const booking = await Booking.findById(req.params.id);
+    const booking = await findBooking(req.params.id);
     if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
     if (!canView(booking, req.user)) return res.status(403).json({ message: 'Không có quyền' });
 
     const isAdmin = req.user.role === 'admin';
     if (booking.status === 'cancelled') return res.status(400).json({ message: 'Đơn đã được huỷ trước đó' });
+    if (['checked_in', 'completed'].includes(booking.status)) {
+      return res.status(400).json({ message: 'Khách đã nhận phòng, không thể huỷ đơn' });
+    }
     if (booking.status === 'confirmed' && !isAdmin) {
       return res.status(400).json({ message: 'Đơn đã được xác nhận, vui lòng liên hệ khách sạn để huỷ' });
     }
@@ -135,6 +172,15 @@ router.post('/:id/cancel', auth, async (req, res) => {
     booking.cancelledAt = new Date();
     booking.cancelReason = String(req.body.reason || (isAdmin ? 'Khách sạn huỷ đơn' : 'Khách huỷ đơn')).slice(0, 300);
     await booking.save();
+    await releaseVoucher(booking.voucherCode);
+
+    if (isAdmin) {
+      await notifyBooking(booking, {
+        title: 'Đơn đặt phòng đã bị huỷ',
+        body: `Khách sạn đã huỷ đơn ${booking.paymentCode}. ${booking.paymentConfirmed ? 'Khách sạn sẽ liên hệ để hoàn tiền cọc.' : ''}`,
+        email: true,
+      });
+    }
 
     res.json({ message: 'Đã huỷ đơn', booking });
   } catch (err) {
@@ -145,14 +191,72 @@ router.post('/:id/cancel', auth, async (req, res) => {
 // ===== ADMIN: xác nhận đơn =====
 router.put('/:id/confirm', auth, adminOnly, async (req, res) => {
   try {
-    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Không tìm thấy đơn' });
-    const booking = await Booking.findById(req.params.id);
+    const booking = await findBooking(req.params.id);
     if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
-    if (booking.status === 'cancelled') return res.status(400).json({ message: 'Không thể xác nhận đơn đã huỷ' });
+    if (!['pending', 'paid'].includes(booking.status)) {
+      return res.status(400).json({ message: 'Chỉ xác nhận được đơn đang chờ' });
+    }
 
     booking.status = 'confirmed';
+    booking.confirmedAt = new Date();
     await booking.save();
+
+    await notifyBooking(booking, {
+      title: 'Đơn đặt phòng đã được xác nhận',
+      body: `Khách sạn đã xác nhận đơn ${booking.paymentCode}. Hẹn gặp quý khách ngày ${fmtDate(booking.checkIn)}!`,
+      email: true,
+    });
+
     res.json({ message: 'Đã xác nhận đơn', booking });
+  } catch (err) {
+    res.status(500).json({ message: 'Lỗi server' });
+  }
+});
+
+// ===== ADMIN: khách nhận phòng =====
+router.put('/:id/check-in', auth, adminOnly, async (req, res) => {
+  try {
+    const booking = await findBooking(req.params.id);
+    if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
+    if (!['paid', 'confirmed'].includes(booking.status)) {
+      return res.status(400).json({ message: 'Chỉ nhận phòng cho đơn đã cọc hoặc đã xác nhận' });
+    }
+
+    booking.status = 'checked_in';
+    booking.checkedInAt = new Date();
+    if (!booking.confirmedAt) booking.confirmedAt = booking.checkedInAt;
+    await booking.save();
+
+    await notifyBooking(booking, {
+      title: 'Chào mừng quý khách',
+      body: `Bạn đã nhận phòng ${booking.room?.name || ''}. Chúc quý khách có kỳ nghỉ tuyệt vời!`,
+    });
+
+    res.json({ message: 'Đã nhận phòng', booking });
+  } catch (err) {
+    res.status(500).json({ message: 'Lỗi server' });
+  }
+});
+
+// ===== ADMIN: khách trả phòng =====
+router.put('/:id/check-out', auth, adminOnly, async (req, res) => {
+  try {
+    const booking = await findBooking(req.params.id);
+    if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
+    if (booking.status !== 'checked_in') {
+      return res.status(400).json({ message: 'Chỉ trả phòng cho khách đang lưu trú' });
+    }
+
+    booking.status = 'completed';
+    booking.completedAt = new Date();
+    await booking.save();
+
+    await notifyBooking(booking, {
+      title: 'Cảm ơn quý khách',
+      body: `Bạn đã trả phòng ${booking.room?.name || ''}. Hãy dành chút thời gian đánh giá kỳ nghỉ để giúp chúng tôi phục vụ tốt hơn!`,
+    });
+
+    res.json({ message: 'Đã trả phòng', booking });
   } catch (err) {
     res.status(500).json({ message: 'Lỗi server' });
   }

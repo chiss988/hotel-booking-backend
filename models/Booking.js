@@ -5,16 +5,22 @@ const bookingSchema = new mongoose.Schema({
   room: { type: mongoose.Schema.Types.ObjectId, ref: 'Room', required: true },
   checkIn: { type: Date, required: true },
   checkOut: { type: Date, required: true },
+  guests: { type: Number, default: 1 },
+  specialRequests: { type: String, default: '' },
 
   // Giá chốt tại thời điểm đặt (đổi giá phòng sau này không ảnh hưởng đơn cũ)
   pricePerNight: { type: Number, default: 0 },
   nights: { type: Number, default: 1 },
-  totalPrice: { type: Number, default: 0 },
+  subtotal: { type: Number, default: 0 },     // tiền phòng trước giảm giá
+  voucherCode: { type: String, default: '' },
+  discount: { type: Number, default: 0 },
+  totalPrice: { type: Number, default: 0 },   // sau giảm giá
 
   depositAmount: { type: Number, default: 100000 },
   status: {
     type: String,
-    enum: ['pending', 'paid', 'confirmed', 'cancelled'],
+    // pending: chờ cọc | paid: đã cọc | confirmed: đã xác nhận | checked_in: đang ở | completed: đã trả phòng | cancelled: huỷ
+    enum: ['pending', 'paid', 'confirmed', 'checked_in', 'completed', 'cancelled'],
     default: 'pending',
   },
 
@@ -27,6 +33,9 @@ const bookingSchema = new mongoose.Schema({
   sepayTxnId: { type: String, index: true, sparse: true },
   paymentNote: { type: String, default: '' },
 
+  confirmedAt: { type: Date },
+  checkedInAt: { type: Date },
+  completedAt: { type: Date },
   cancelledAt: { type: Date },
   cancelReason: { type: String, default: '' },
 }, { timestamps: true });

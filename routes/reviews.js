@@ -31,8 +31,11 @@ router.post('/', auth, async (req, res) => {
     const booking = await Booking.findById(bookingId);
     if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
     if (String(booking.user) !== String(req.user.id)) return res.status(403).json({ message: 'Không có quyền' });
-    if (booking.status !== 'confirmed') {
-      return res.status(400).json({ message: 'Chỉ đánh giá được đơn đã được khách sạn xác nhận' });
+    const stayed =
+      booking.status === 'completed' ||
+      (['confirmed', 'checked_in'].includes(booking.status) && new Date(booking.checkOut) <= new Date());
+    if (!stayed) {
+      return res.status(400).json({ message: 'Bạn có thể đánh giá sau khi kết thúc kỳ nghỉ' });
     }
     if (await Review.exists({ booking: booking._id })) {
       return res.status(400).json({ message: 'Bạn đã đánh giá đơn này rồi' });
