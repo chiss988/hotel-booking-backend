@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const Booking = require('../models/Booking');
-const { findOverlap } = require('../utils/booking');
+const { reserveNights } = require('../utils/booking');
 const { notifyBooking, fmtVND } = require('../utils/notify');
 
 // SePay gọi vào đây mỗi khi tài khoản ngân hàng có biến động số dư
@@ -48,8 +48,8 @@ router.post('/sepay-webhook', async (req, res) => {
       booking.status = 'paid';
     } else if (booking.status === 'cancelled') {
       // Tiền về sau khi đơn đã hết hạn: mở lại đơn nếu phòng vẫn trống
-      const taken = await findOverlap(booking.room, booking.checkIn, booking.checkOut, booking._id);
-      if (taken) {
+      const ok = await reserveNights(booking);
+      if (!ok) {
         booking.paymentNote = 'Nhận cọc sau khi đơn hết hạn và phòng đã có người đặt – cần hoàn tiền cho khách';
       } else {
         booking.status = 'paid';

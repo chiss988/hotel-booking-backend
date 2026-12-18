@@ -12,7 +12,11 @@ const {
   genPaymentCode,
   paymentInfo,
   countNights,
+  reserveNights,
+  releaseNights,
 } = require('../utils/booking');
+const User = require('../models/User');
+const { bookingLimiter } = require('../utils/rateLimits');
 const { checkVoucher, consumeVoucher, releaseVoucher } = require('../utils/voucher');
 const { notifyBooking, fmtDate } = require('../utils/notify');
 
@@ -25,7 +29,7 @@ const findBooking = async (id) =>
   mongoose.isValidObjectId(id) ? Booking.findById(id).populate('room') : null;
 
 // ===== KHÁCH: tạo đơn đặt phòng =====
-router.post('/', auth, async (req, res) => {
+router.post('/', bookingLimiter, auth, async (req, res) => {
   try {
     const { roomId, checkIn, checkOut } = req.body;
     if (!mongoose.isValidObjectId(roomId)) return res.status(400).json({ message: 'Phòng không hợp lệ' });
@@ -87,6 +91,12 @@ router.post('/', auth, async (req, res) => {
       depositAmount: DEPOSIT_AMOUNT,
       paymentCode: await genPaymentCode(),
     });
+    // Khoá từng đêm – nếu có người vừa đặt trùng cùng lúc thì huỷ đơn này
+    if (!(await reserveNights(booking))) {
+      await Booking.deleteOne({ _id: booking._id });
+      if (voucherCode) await releaseVoucher(voucherCode);
+      return res.status(409).json({ message: 'Phòng vừa có người khác đặt trong khoảng ngày này, vui lòng chọn ngày khác' });
+    }
     booking.room = room;
 
     await notifyBooking(booking, {
@@ -123,15 +133,61 @@ router.get('/my-bookings', auth, async (req, res) => {
   }
 });
 
-// ===== ADMIN: tất cả đơn =====
+// ===== ADMIN: danh sách đơn =====
+// Không có ?page -> trả toàn bộ (dùng cho màn Doanh thu)
+// Có ?page=1&limit=20&status=paid&q=abc -> trả theo trang + thống kê
+const escapeRegex = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 router.get('/', auth, adminOnly, async (req, res) => {
   try {
     await expireStaleBookings();
-    const bookings = await Booking.find()
-      .populate('user', 'name email phone')
-      .populate('room')
-      .sort({ createdAt: -1 });
-    res.json(bookings);
+
+    if (!req.query.page) {
+      const all = await Booking.find()
+        .populate('user', 'name email phone')
+        .populate('room')
+        .sort({ createdAt: -1 });
+      return res.json(all);
+    }
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 20));
+    const filter = {};
+    if (req.query.status && req.query.status !== 'all') filter.status = String(req.query.status);
+
+    const q = String(req.query.q || '').trim();
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), 'i');
+      const [users, rooms] = await Promise.all([
+        User.find({ $or: [{ name: rx }, { email: rx }, { phone: rx }] }).select('_id').limit(200),
+        Room.find({ name: rx }).select('_id').limit(200),
+      ]);
+      filter.$or = [
+        { paymentCode: rx },
+        { user: { $in: users.map((u) => u._id) } },
+        { room: { $in: rooms.map((r) => r._id) } },
+      ];
+    }
+
+    const [items, total, counts, depositAgg] = await Promise.all([
+      Booking.find(filter)
+        .populate('user', 'name email phone')
+        .populate('room')
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit),
+      Booking.countDocuments(filter),
+      Booking.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+      Booking.aggregate([
+        { $match: { paymentConfirmed: true } },
+        { $group: { _id: null, sum: { $sum: { $ifNull: ['$paidAmount', '$depositAmount'] } } } },
+      ]),
+    ]);
+
+    const stats = { total: 0, deposit: depositAgg[0]?.sum || 0 };
+    counts.forEach((c) => { stats[c._id] = c.n; stats.total += c.n; });
+
+    res.json({ items, total, page, pages: Math.max(1, Math.ceil(total / limit)), stats });
   } catch (err) {
     res.status(500).json({ message: 'Lỗi server' });
   }
@@ -172,6 +228,7 @@ router.post('/:id/cancel', auth, async (req, res) => {
     booking.cancelledAt = new Date();
     booking.cancelReason = String(req.body.reason || (isAdmin ? 'Khách sạn huỷ đơn' : 'Khách huỷ đơn')).slice(0, 300);
     await booking.save();
+    await releaseNights(booking._id);
     await releaseVoucher(booking.voucherCode);
 
     if (isAdmin) {

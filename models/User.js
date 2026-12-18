@@ -24,6 +24,11 @@ const userSchema = new mongoose.Schema({
   phone: {
     type: String,
     default: ''
+  },
+  // Tăng lên mỗi khi đổi mật khẩu -> mọi phiên đăng nhập cũ bị đăng xuất
+  tokenVersion: {
+    type: Number,
+    default: 0
   }
 }, { timestamps: true });
 

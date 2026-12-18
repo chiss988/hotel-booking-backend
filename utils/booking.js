@@ -1,20 +1,74 @@
 const crypto = require('crypto');
 const Booking = require('../models/Booking');
+const BookingNight = require('../models/BookingNight');
+const { releaseVoucher } = require('./voucher');
+
+const countNights = (checkIn, checkOut) =>
+  Math.max(1, Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000));
 
 const HOLD_MINUTES = Number(process.env.HOLD_MINUTES || 15);    // giữ phòng chờ cọc
 const DEPOSIT_AMOUNT = Number(process.env.DEPOSIT_AMOUNT || 100000);
 const ACTIVE_STATUSES = ['pending', 'paid', 'confirmed', 'checked_in'];
 
-// Đơn chờ cọc quá hạn -> tự huỷ để nhả phòng
-const expireStaleBookings = () =>
-  Booking.updateMany(
-    {
-      status: 'pending',
-      paymentConfirmed: false,
-      createdAt: { $lt: new Date(Date.now() - HOLD_MINUTES * 60 * 1000) },
-    },
+// 'YYYY-MM-DD' theo giờ Việt Nam
+const vnDay = (d) => new Date(d).toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
+
+// Danh sách các đêm của 1 đơn (đêm = ngày nhận phòng, ngày kế tiếp, ...)
+const nightKeys = (checkIn, nights) => {
+  const keys = [];
+  const base = new Date(`${vnDay(checkIn)}T00:00:00Z`);
+  for (let i = 0; i < nights; i++) {
+    const d = new Date(base.getTime() + i * 86400000);
+    keys.push(d.toISOString().slice(0, 10));
+  }
+  return keys;
+};
+
+// Khoá các đêm cho 1 đơn. Trả về false nếu đã có người khoá trước (trùng phòng).
+const reserveNights = async (booking) => {
+  const keys = nightKeys(booking.checkIn, booking.nights || countNights(booking.checkIn, booking.checkOut));
+  try {
+    await BookingNight.insertMany(
+      keys.map((night) => ({ room: booking.room?._id || booking.room, night, booking: booking._id })),
+      { ordered: true }
+    );
+    return true;
+  } catch (err) {
+    if (err.code === 11000) {
+      await BookingNight.deleteMany({ booking: booking._id }); // gỡ những đêm vừa khoá được
+      return false;
+    }
+    throw err;
+  }
+};
+
+// Nhả phòng cho các đơn bị huỷ
+const releaseNights = (bookingIds) =>
+  BookingNight.deleteMany({ booking: { $in: [].concat(bookingIds) } });
+
+// Đơn chờ cọc quá hạn -> tự huỷ để nhả phòng + trả lại lượt mã giảm giá
+const expireStaleBookings = async () => {
+  const stale = await Booking.find({
+    status: 'pending',
+    paymentConfirmed: false,
+    createdAt: { $lt: new Date(Date.now() - HOLD_MINUTES * 60 * 1000) },
+  }).select('_id voucherCode');
+  if (!stale.length) return;
+
+  const ids = stale.map((b) => b._id);
+  // Chỉ cập nhật đơn vẫn còn 'pending' (tránh đè lên đơn vừa được thanh toán)
+  const res = await Booking.updateMany(
+    { _id: { $in: ids }, status: 'pending', paymentConfirmed: false },
     { status: 'cancelled', cancelledAt: new Date(), cancelReason: 'Quá hạn thanh toán cọc' }
   );
+  if (!res.modifiedCount) return;
+
+  const cancelled = await Booking.find({ _id: { $in: ids }, status: 'cancelled' }).select('_id voucherCode');
+  await releaseNights(cancelled.map((b) => b._id));
+  for (const b of cancelled) {
+    if (b.voucherCode) await releaseVoucher(b.voucherCode);
+  }
+};
 
 // Tìm đơn đang giữ phòng bị trùng khoảng ngày
 const findOverlap = (roomId, checkIn, checkOut, excludeId) =>
@@ -59,8 +113,6 @@ const paymentInfo = (booking) => {
   };
 };
 
-const countNights = (checkIn, checkOut) =>
-  Math.max(1, Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000));
 
 module.exports = {
   HOLD_MINUTES,
@@ -71,4 +123,7 @@ module.exports = {
   genPaymentCode,
   paymentInfo,
   countNights,
+  reserveNights,
+  releaseNights,
+  nightKeys,
 };

@@ -6,6 +6,10 @@ const User = require('../models/User');
 const Otp = require('../models/Otp');
 const { auth } = require('../middleware/auth');
 const { issueOtp, checkOtp, waitSeconds, RESEND_AFTER_SEC } = require('../utils/otp');
+const { loginLimiter, otpLimiter, verifyLimiter } = require('../utils/rateLimits');
+const Booking = require('../models/Booking');
+const Notification = require('../models/Notification');
+const { releaseNights } = require('../utils/booking');
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_RE = /^0\d{9}$/;
@@ -13,7 +17,7 @@ const PHONE_RE = /^0\d{9}$/;
 const normEmail = (e) => String(e || '').trim().toLowerCase();
 
 const signToken = (user) =>
-  jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  jwt.sign({ id: user._id, role: user.role, tv: user.tokenVersion || 0 }, process.env.JWT_SECRET, { expiresIn: '30d' });
 
 const publicUser = (user) => ({
   id: user._id,
@@ -26,7 +30,7 @@ const publicUser = (user) => ({
 // ===== ĐĂNG KÝ (2 bước: gửi mã -> xác nhận mã) =====
 
 // Bước 1: kiểm tra thông tin, gửi mã OTP về email
-router.post('/register/send-otp', async (req, res) => {
+router.post('/register/send-otp', otpLimiter, async (req, res) => {
   try {
     const name = String(req.body.name || '').trim();
     const email = normEmail(req.body.email);
@@ -58,7 +62,7 @@ router.post('/register/send-otp', async (req, res) => {
 });
 
 // Gửi lại mã đăng ký
-router.post('/register/resend', async (req, res) => {
+router.post('/register/resend', otpLimiter, async (req, res) => {
   try {
     const email = normEmail(req.body.email);
     const otp = await Otp.findOne({ email, purpose: 'register' });
@@ -77,7 +81,7 @@ router.post('/register/resend', async (req, res) => {
 });
 
 // Bước 2: xác nhận mã -> tạo tài khoản
-router.post('/register/verify', async (req, res) => {
+router.post('/register/verify', verifyLimiter, async (req, res) => {
   try {
     const email = normEmail(req.body.email);
     const result = await checkOtp({ email, purpose: 'register', code: req.body.code });
@@ -108,7 +112,7 @@ router.post('/register', (req, res) => {
 });
 
 // ===== ĐĂNG NHẬP =====
-router.post('/login', async (req, res) => {
+router.post('/login', loginLimiter, async (req, res) => {
   try {
     const email = normEmail(req.body.email);
     const password = String(req.body.password || '');
@@ -128,7 +132,7 @@ router.post('/login', async (req, res) => {
 // ===== QUÊN MẬT KHẨU =====
 
 // Bước 1: gửi mã (luôn trả lời giống nhau để không lộ email nào đã đăng ký)
-router.post('/forgot-password', async (req, res) => {
+router.post('/forgot-password', otpLimiter, async (req, res) => {
   try {
     const email = normEmail(req.body.email);
     if (!EMAIL_RE.test(email)) return res.status(400).json({ message: 'Email không hợp lệ' });
@@ -151,7 +155,7 @@ router.post('/forgot-password', async (req, res) => {
 });
 
 // Bước 2: xác nhận mã + đặt mật khẩu mới
-router.post('/reset-password', async (req, res) => {
+router.post('/reset-password', verifyLimiter, async (req, res) => {
   try {
     const email = normEmail(req.body.email);
     const newPassword = String(req.body.newPassword || '');
@@ -164,6 +168,7 @@ router.post('/reset-password', async (req, res) => {
     if (!user) return res.status(400).json({ message: 'Tài khoản không tồn tại' });
 
     user.password = await bcrypt.hash(newPassword, 10);
+    user.tokenVersion = (user.tokenVersion || 0) + 1; // đăng xuất mọi thiết bị đang đăng nhập
     await user.save();
     await Otp.deleteOne({ email, purpose: 'reset' });
 
@@ -201,6 +206,45 @@ router.put('/me', auth, async (req, res) => {
     }
     await user.save();
     res.json(publicUser(user));
+  } catch (err) {
+    res.status(500).json({ message: 'Lỗi server' });
+  }
+});
+
+// ===== XOÁ TÀI KHOẢN (bắt buộc khi đưa app lên App Store / Google Play) =====
+router.delete('/me', auth, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return res.status(404).json({ message: 'Không tìm thấy tài khoản' });
+    if (user.role === 'admin') return res.status(400).json({ message: 'Không thể xoá tài khoản quản trị từ app' });
+
+    const ok = await bcrypt.compare(String(req.body.password || ''), user.password);
+    if (!ok) return res.status(400).json({ message: 'Mật khẩu không đúng' });
+
+    // Còn đơn đã cọc / đã xác nhận / đang ở -> không cho xoá
+    const active = await Booking.exists({ user: user._id, status: { $in: ['paid', 'confirmed', 'checked_in'] } });
+    if (active) {
+      return res.status(400).json({
+        message: 'Bạn còn đơn đặt phòng đang hoạt động. Vui lòng hoàn tất hoặc liên hệ khách sạn để huỷ trước khi xoá tài khoản.',
+      });
+    }
+
+    // Huỷ các đơn chờ cọc, nhả phòng
+    const pending = await Booking.find({ user: user._id, status: 'pending' }).select('_id');
+    if (pending.length) {
+      await Booking.updateMany(
+        { _id: { $in: pending.map((b) => b._id) } },
+        { status: 'cancelled', cancelledAt: new Date(), cancelReason: 'Khách xoá tài khoản' }
+      );
+      await releaseNights(pending.map((b) => b._id));
+    }
+
+    // Lịch sử đơn được giữ lại để đối soát doanh thu, nhưng không còn gắn với thông tin cá nhân
+    await Notification.deleteMany({ user: user._id });
+    await Otp.deleteMany({ email: user.email });
+    await User.deleteOne({ _id: user._id });
+
+    res.json({ message: 'Tài khoản đã được xoá' });
   } catch (err) {
     res.status(500).json({ message: 'Lỗi server' });
   }
