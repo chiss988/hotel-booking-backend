@@ -47,7 +47,18 @@ const releaseNights = (bookingIds) =>
   BookingNight.deleteMany({ booking: { $in: [].concat(bookingIds) } });
 
 // Đơn chờ cọc quá hạn -> tự huỷ để nhả phòng + trả lại lượt mã giảm giá
-const expireStaleBookings = async () => {
+// Chạy tối đa 1 lần / 20 giây (trước đây chạy ở MỌI yêu cầu -> chậm). force = bỏ qua giới hạn.
+let lastExpireRun = 0;
+let expireRunning = null;
+const expireStaleBookings = async (force = false) => {
+  if (!force && Date.now() - lastExpireRun < 20 * 1000) return;
+  if (expireRunning) return expireRunning;
+  lastExpireRun = Date.now();
+  expireRunning = runExpire().finally(() => { expireRunning = null; });
+  return expireRunning;
+};
+
+const runExpire = async () => {
   const stale = await Booking.find({
     status: 'pending',
     paymentConfirmed: false,

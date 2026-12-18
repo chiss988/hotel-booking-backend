@@ -57,7 +57,7 @@ router.post('/', bookingLimiter, auth, async (req, res) => {
       return res.status(400).json({ message: `Phòng này tối đa ${room.capacity} khách` });
     }
 
-    await expireStaleBookings();
+    await expireStaleBookings(true); // đặt phòng cần dữ liệu mới nhất
     if (await findOverlap(room._id, ci, co)) {
       return res.status(409).json({ message: 'Phòng đã có người đặt trong khoảng ngày này, vui lòng chọn ngày khác' });
     }
@@ -145,8 +145,9 @@ router.get('/', auth, adminOnly, async (req, res) => {
     if (!req.query.page) {
       const all = await Booking.find()
         .populate('user', 'name email phone')
-        .populate('room')
-        .sort({ createdAt: -1 });
+        .populate('room', 'name type price images')
+        .sort({ createdAt: -1 })
+        .lean();
       return res.json(all);
     }
 
@@ -172,10 +173,11 @@ router.get('/', auth, adminOnly, async (req, res) => {
     const [items, total, counts, depositAgg] = await Promise.all([
       Booking.find(filter)
         .populate('user', 'name email phone')
-        .populate('room')
+        .populate('room', 'name type price images capacity')
         .sort({ createdAt: -1 })
         .skip((page - 1) * limit)
-        .limit(limit),
+        .limit(limit)
+        .lean(),
       Booking.countDocuments(filter),
       Booking.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
       Booking.aggregate([

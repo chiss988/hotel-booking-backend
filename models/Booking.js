@@ -41,5 +41,9 @@ const bookingSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 bookingSchema.index({ room: 1, status: 1, checkIn: 1, checkOut: 1 });
+bookingSchema.index({ user: 1, createdAt: -1 });           // đơn của tôi
+bookingSchema.index({ status: 1, createdAt: -1 });         // admin lọc theo trạng thái
+bookingSchema.index({ createdAt: -1 });                    // admin xem tất cả
+bookingSchema.index({ status: 1, paymentConfirmed: 1, createdAt: 1 }); // dọn đơn quá hạn
 
 module.exports = mongoose.model('Booking', bookingSchema);

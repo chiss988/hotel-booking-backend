@@ -16,7 +16,7 @@ const auth = async (req, res, next) => {
   }
 
   try {
-    const user = await User.findById(decoded.id).select('role tokenVersion');
+    const user = await User.findById(decoded.id).select('role tokenVersion').lean();
     if (!user) {
       return res.status(401).json({ message: 'Tài khoản không còn tồn tại', code: 'USER_GONE' });
     }

@@ -75,14 +75,47 @@ router.post('/upload', auth, adminOnly, (req, res) => {
 });
 
 // Public: xem ảnh
+// Bộ nhớ đệm ảnh trong RAM (tối đa ~40MB) để không phải đọc MongoDB mỗi lần
+const IMG_CACHE_MAX = 40 * 1024 * 1024;
+const imgCache = new Map(); // id -> { data, type, etag }
+let imgCacheSize = 0;
+const cacheImage = (id, entry) => {
+  if (entry.data.length > 5 * 1024 * 1024) return;
+  imgCache.set(id, entry);
+  imgCacheSize += entry.data.length;
+  while (imgCacheSize > IMG_CACHE_MAX && imgCache.size) {
+    const [oldId, old] = imgCache.entries().next().value; // bỏ ảnh cũ nhất
+    imgCache.delete(oldId);
+    imgCacheSize -= old.data.length;
+  }
+};
+
+const sendImage = (req, res, entry) => {
+  res.set('Cache-Control', 'public, max-age=31536000, immutable');
+  res.set('ETag', entry.etag);
+  if (req.headers['if-none-match'] === entry.etag) return res.status(304).end();
+  res.set('Content-Type', entry.type);
+  res.send(entry.data);
+};
+
 router.get('/images/:id', async (req, res) => {
   try {
-    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).end();
-    const img = await RoomImage.findById(req.params.id);
+    const id = req.params.id;
+    if (!mongoose.isValidObjectId(id)) return res.status(404).end();
+
+    const hit = imgCache.get(id);
+    if (hit) {
+      imgCache.delete(id); // đưa lên đầu (dùng gần nhất)
+      imgCache.set(id, hit);
+      return sendImage(req, res, hit);
+    }
+
+    const img = await RoomImage.findById(id).select('data contentType').lean();
     if (!img) return res.status(404).end();
-    res.set('Content-Type', img.contentType);
-    res.set('Cache-Control', 'public, max-age=31536000, immutable');
-    res.send(img.data);
+    const data = Buffer.isBuffer(img.data) ? img.data : Buffer.from(img.data.buffer || img.data);
+    const entry = { data, type: img.contentType, etag: `"${id}"` };
+    cacheImage(id, entry);
+    sendImage(req, res, entry);
   } catch (e) {
     res.status(500).end();
   }
@@ -111,7 +144,8 @@ router.get('/', async (req, res) => {
       filter.available = { $ne: false };
     }
 
-    const rooms = await Room.find(filter).sort({ createdAt: -1 });
+    const rooms = await Room.find(filter).sort({ createdAt: -1 }).lean();
+    res.set('Cache-Control', 'no-cache');
     res.json(rooms);
   } catch (e) {
     res.status(500).json({ message: 'Lỗi server' });
@@ -140,7 +174,7 @@ router.get('/:id', async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(404).json({ message: 'Không tìm thấy phòng' });
     }
-    const room = await Room.findById(req.params.id);
+    const room = await Room.findById(req.params.id).lean();
     if (!room) return res.status(404).json({ message: 'Không tìm thấy phòng' });
     res.json(room);
   } catch (e) {
@@ -178,7 +212,10 @@ router.put('/:id', auth, adminOnly, async (req, res) => {
 
     const keep = new Set(room.images);
     const removedIds = (old.images || []).filter((p) => !keep.has(p)).map(toImageId).filter(Boolean);
-    if (removedIds.length) await RoomImage.deleteMany({ _id: { $in: removedIds } });
+    if (removedIds.length) {
+      await RoomImage.deleteMany({ _id: { $in: removedIds } });
+      removedIds.forEach((rid) => imgCache.delete(String(rid)));
+    }
     await RoomImage.updateMany({ _id: { $in: room.images.map(toImageId) } }, { room: room._id });
 
     res.json(room);

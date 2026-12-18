@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const helmet = require('helmet');
+const compression = require('compression');
 const { apiLimiter } = require('./utils/rateLimits');
 require('dotenv').config();
 
@@ -16,6 +17,8 @@ app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } })); // c
 const origins = (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
 app.use(cors(origins.length ? { origin: origins } : {}));
 app.use(express.json({ limit: '200kb' }));
+// Nén JSON trả về (danh sách phòng/đơn nhỏ đi 70–90%). Ảnh JPEG đã nén sẵn nên bỏ qua.
+app.use(compression({ filter: (req, res) => !req.path.includes('/rooms/images/') && compression.filter(req, res) }));
 
 // Kết nối MongoDB
 mongoose.connect(process.env.MONGO_URI)
@@ -52,6 +55,12 @@ app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ message: 'Dữ liệu không hợp lệ' });
   res.status(500).json({ message: 'Lỗi server' });
 });
+
+// Dọn đơn quá hạn chạy nền mỗi phút (không bắt người dùng phải chờ)
+const { expireStaleBookings } = require('./utils/booking');
+setInterval(() => {
+  if (mongoose.connection.readyState === 1) expireStaleBookings(true).catch(() => {});
+}, 60 * 1000);
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
