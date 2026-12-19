@@ -102,28 +102,56 @@ const genPaymentCode = async () => {
   throw new Error('Không tạo được mã thanh toán');
 };
 
+// Tự xác nhận đơn khi nhận được tiền (giống Agoda/Booking). Đặt AUTO_CONFIRM=false để admin tự duyệt.
+const AUTO_CONFIRM = process.env.AUTO_CONFIRM !== 'false';
+
+// Tổng tiền khách đã trả (tương thích đơn cũ chưa có sổ thu tiền)
+const paidOf = (b) => {
+  if (Array.isArray(b.payments) && b.payments.length) return b.payments.reduce((s, p) => s + (p.amount || 0), 0);
+  return b.paymentConfirmed ? b.paidAmount || b.depositAmount || 0 : 0;
+};
+const totalOf = (b) => b.totalPrice || (b.pricePerNight || 0) * (b.nights || 1);
+const balanceOf = (b) => Math.max(0, totalOf(b) - paidOf(b));
+
+// Ghi 1 khoản thu vào sổ
+const addPayment = (booking, { amount, method = 'transfer', source = 'online', txnId = '', note = '', by }) => {
+  if (!Array.isArray(booking.payments)) booking.payments = [];
+  // Đơn cũ đã cọc nhưng chưa có sổ -> ghi bù khoản cọc trước
+  if (!booking.payments.length && booking.paymentConfirmed && (booking.paidAmount || 0) > 0 && !txnId) {
+    booking.payments.push({ amount: booking.paidAmount, method: 'transfer', source: 'online', note: 'Đặt cọc', at: booking.paidAt || booking.createdAt });
+  }
+  booking.payments.push({ amount, method, source, txnId, note, by, at: new Date() });
+  booking.paidTotal = booking.payments.reduce((s, p) => s + (p.amount || 0), 0);
+  if (booking.paidTotal >= totalOf(booking) && !booking.fullyPaidAt) booking.fullyPaidAt = new Date();
+};
+
 // Thông tin để app hiển thị QR chuyển khoản
+// stage 'deposit' = khoản trả trước khi đặt | 'balance' = phần còn lại
 const paymentInfo = (booking) => {
   const acc = process.env.BANK_ACCOUNT_NO || '';
   const bank = process.env.BANK_CODE || '';
-  const amount = booking.depositAmount;
+  const stage = booking.paymentConfirmed ? 'balance' : 'deposit';
+  const amount = stage === 'deposit' ? booking.depositAmount : balanceOf(booking);
   const content = booking.paymentCode || '';
   const configured = Boolean(acc && bank);
 
   return {
     configured,
+    stage,
     bankCode: bank,
     accountNumber: acc,
     accountName: process.env.BANK_ACCOUNT_NAME || '',
     amount,
+    total: totalOf(booking),
+    paid: paidOf(booking),
+    balance: balanceOf(booking),
     content,
-    qrUrl: configured
+    qrUrl: configured && amount > 0
       ? `https://qr.sepay.vn/img?acc=${encodeURIComponent(acc)}&bank=${encodeURIComponent(bank)}&amount=${amount}&des=${encodeURIComponent(content)}&template=compact`
       : '',
     expiresAt: new Date(new Date(booking.createdAt).getTime() + HOLD_MINUTES * 60 * 1000),
   };
 };
-
 
 module.exports = {
   HOLD_MINUTES,
@@ -134,6 +162,11 @@ module.exports = {
   genPaymentCode,
   paymentInfo,
   countNights,
+  AUTO_CONFIRM,
+  paidOf,
+  totalOf,
+  balanceOf,
+  addPayment,
   reserveNights,
   releaseNights,
   nightKeys,

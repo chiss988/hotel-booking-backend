@@ -14,11 +14,14 @@ const {
   countNights,
   reserveNights,
   releaseNights,
+  addPayment,
+  balanceOf,
+  paidOf,
 } = require('../utils/booking');
 const User = require('../models/User');
 const { bookingLimiter } = require('../utils/rateLimits');
 const { checkVoucher, consumeVoucher, releaseVoucher } = require('../utils/voucher');
-const { notifyBooking, fmtDate } = require('../utils/notify');
+const { notifyBooking, sendInvoice, fmtDate, fmtVND, METHOD_LABEL } = require('../utils/notify');
 
 const MAX_NIGHTS = 30;
 
@@ -75,6 +78,11 @@ router.post('/', bookingLimiter, auth, async (req, res) => {
       voucherCode = r.voucher.code;
     }
 
+    // Khách chọn trả trước toàn bộ hay chỉ đặt cọc
+    const paymentOption = req.body.paymentOption === 'full' ? 'full' : 'deposit';
+    const total = subtotal - discount;
+    const payNow = paymentOption === 'full' ? total : Math.min(DEPOSIT_AMOUNT, total);
+
     const booking = await Booking.create({
       user: req.user.id,
       room: room._id,
@@ -88,7 +96,8 @@ router.post('/', bookingLimiter, auth, async (req, res) => {
       voucherCode,
       discount,
       totalPrice: subtotal - discount,
-      depositAmount: DEPOSIT_AMOUNT,
+      paymentOption,
+      depositAmount: payNow,
       paymentCode: await genPaymentCode(),
     });
     // Khoá từng đêm – nếu có người vừa đặt trùng cùng lúc thì huỷ đơn này
@@ -101,7 +110,7 @@ router.post('/', bookingLimiter, auth, async (req, res) => {
 
     await notifyBooking(booking, {
       title: 'Đã tạo đơn đặt phòng',
-      body: `Đơn ${booking.paymentCode} – ${room.name}, ${fmtDate(ci)} → ${fmtDate(co)}. Vui lòng chuyển khoản đặt cọc trong 15 phút để giữ phòng.`,
+      body: `Đơn ${booking.paymentCode} – ${room.name}, ${fmtDate(ci)} → ${fmtDate(co)}. Vui lòng chuyển khoản ${fmtVND(payNow)} trong 15 phút để giữ phòng.`,
     });
 
     res.status(201).json({
@@ -236,7 +245,7 @@ router.post('/:id/cancel', auth, async (req, res) => {
     if (isAdmin) {
       await notifyBooking(booking, {
         title: 'Đơn đặt phòng đã bị huỷ',
-        body: `Khách sạn đã huỷ đơn ${booking.paymentCode}. ${booking.paymentConfirmed ? 'Khách sạn sẽ liên hệ để hoàn tiền cọc.' : ''}`,
+        body: `Khách sạn đã huỷ đơn ${booking.paymentCode}. ${paidOf(booking) > 0 ? `Khách sạn sẽ liên hệ để hoàn ${fmtVND(paidOf(booking))} bạn đã thanh toán.` : ''}`,
         email: true,
       });
     }
@@ -297,13 +306,56 @@ router.put('/:id/check-in', auth, adminOnly, async (req, res) => {
   }
 });
 
-// ===== ADMIN: khách trả phòng =====
+// ===== ADMIN: thu tiền tại quầy (tiền mặt / thẻ / chuyển khoản đã nhận ngoài hệ thống) =====
+router.post('/:id/collect', auth, adminOnly, async (req, res) => {
+  try {
+    const booking = await findBooking(req.params.id);
+    if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
+    if (booking.status === 'cancelled') return res.status(400).json({ message: 'Đơn đã huỷ' });
+
+    const method = ['cash', 'card', 'transfer'].includes(req.body.method) ? req.body.method : null;
+    if (!method) return res.status(400).json({ message: 'Vui lòng chọn phương thức thanh toán' });
+
+    const balance = balanceOf(booking);
+    if (balance <= 0) return res.status(400).json({ message: 'Đơn đã được thanh toán đủ' });
+    const amount = Math.round(Number(req.body.amount) || balance);
+    if (amount <= 0 || amount > balance) {
+      return res.status(400).json({ message: `Số tiền phải từ 1đ đến ${fmtVND(balance)}` });
+    }
+
+    addPayment(booking, {
+      amount,
+      method,
+      source: 'counter',
+      note: String(req.body.note || 'Thu tại quầy').slice(0, 120),
+      by: req.user.id,
+    });
+    await booking.save();
+
+    const left = balanceOf(booking);
+    await notifyBooking(booking, {
+      title: left === 0 ? 'Đã thanh toán đủ' : 'Đã nhận thanh toán',
+      body: `Khách sạn đã nhận ${fmtVND(amount)} (${METHOD_LABEL[method]}) cho đơn ${booking.paymentCode}.` +
+        (left > 0 ? ` Còn lại ${fmtVND(left)}.` : ''),
+    });
+
+    res.json({ message: 'Đã ghi nhận thanh toán', booking, balance: left });
+  } catch (err) {
+    res.status(500).json({ message: 'Lỗi server' });
+  }
+});
+
+// ===== ADMIN: khách trả phòng (phải thanh toán đủ trước) =====
 router.put('/:id/check-out', auth, adminOnly, async (req, res) => {
   try {
     const booking = await findBooking(req.params.id);
     if (!booking) return res.status(404).json({ message: 'Không tìm thấy đơn' });
     if (booking.status !== 'checked_in') {
       return res.status(400).json({ message: 'Chỉ trả phòng cho khách đang lưu trú' });
+    }
+    const balance = balanceOf(booking);
+    if (balance > 0) {
+      return res.status(400).json({ message: `Khách còn ${fmtVND(balance)} chưa thanh toán, vui lòng thu trước khi trả phòng`, balance });
     }
 
     booking.status = 'completed';
@@ -312,8 +364,9 @@ router.put('/:id/check-out', auth, adminOnly, async (req, res) => {
 
     await notifyBooking(booking, {
       title: 'Cảm ơn quý khách',
-      body: `Bạn đã trả phòng ${booking.room?.name || ''}. Hãy dành chút thời gian đánh giá kỳ nghỉ để giúp chúng tôi phục vụ tốt hơn!`,
+      body: `Bạn đã trả phòng ${booking.room?.name || ''}. Hoá đơn đã được gửi qua email. Hãy dành chút thời gian đánh giá kỳ nghỉ nhé!`,
     });
+    await sendInvoice(booking);
 
     res.json({ message: 'Đã trả phòng', booking });
   } catch (err) {
